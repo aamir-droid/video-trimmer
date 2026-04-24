@@ -1,50 +1,257 @@
-# 🎬 Video Trimmer
+"""Streamlit Video Trimmer — memory-optimised for 512 MB hosts like Render free tier."""
+import gc
+import subprocess
+import tempfile
+from pathlib import Path
 
-A Streamlit web app for bulk-trimming videos using an Excel sheet of start/end timestamps. Upload your videos + spreadsheet, click trim, download all clips as a ZIP.
+import pandas as pd
+import streamlit as st
 
-## Features
+MAX_FILE_MB = 40
+MAX_VIDEOS_PER_SESSION = 2
+MAX_TOTAL_MB = 80
 
-- Upload multiple videos at once
-- Supply start/end times via Excel sheet (`HH:MM:SS`)
-- Two modes: **accurate** (re-encode, exact timing) or **fast** (stream copy, keyframe-aligned)
-- One-click ZIP download of all trimmed clips
-- Memory is freed between sessions so the app stays responsive
+st.set_page_config(page_title="Video Trimmer", page_icon="🎬", layout="centered")
+st.title("🎬 Video Trimmer")
+st.caption("Bulk-trim videos using an Excel sheet of start/end timestamps.")
 
-## Limits (Streamlit Community Cloud free tier)
+st.info(
+    f"**Limits per session:** up to **{MAX_VIDEOS_PER_SESSION} videos**, "
+    f"**{MAX_FILE_MB} MB per file**, **{MAX_TOTAL_MB} MB total**. "
+    "Tuned for low-memory hosts."
+)
 
-| Limit | Value |
-|---|---|
-| Max file size | 200 MB |
-| Max videos per session | 10 |
-| Max total upload per session | 1.5 GB |
-
-These fit within the free-tier runtime (2.7 GB RAM, 2 CPU cores). For heavier workloads, deploy on a paid host or run locally.
-
-## Excel format
+with st.expander("📋 Excel format — click to see", expanded=False):
+    st.markdown(
+        """
+Your Excel file should have three columns:
 
 | Video Name | Start | End |
 |---|---|---|
 | my_video_1 | 00:03:36 | 00:06:10 |
-| my_video_2 | 00:10:00 | 00:12:30 |
 
-The **Video Name** must match the uploaded file's name (without the extension). Matching is case-insensitive.
+- **Video Name** must match the uploaded video's filename (without the extension).
+- **Start / End** in `HH:MM:SS` format.
+"""
+    )
 
-## Run locally
 
-Prerequisites: Python 3.10+ and [FFmpeg](https://ffmpeg.org/download.html) installed and on your PATH.
+def _init_state():
+    st.session_state.setdefault("session_id", 0)
+    st.session_state.setdefault("results", None)
 
-```bash
-pip install -r requirements.txt
-streamlit run app.py
-```
 
-## Deploy on Streamlit Community Cloud
+def _reset_session():
+    st.session_state.results = None
+    st.session_state.session_id += 1
+    gc.collect()
 
-1. Push this repo to GitHub (public).
-2. Go to https://share.streamlit.io and sign in with GitHub.
-3. Click **New app**, select this repo, set the main file to `app.py`, and deploy.
-4. The `packages.txt` ensures FFmpeg is installed on the server automatically.
 
-## License
+_init_state()
+sid = st.session_state.session_id
 
-MIT
+excel_file = st.file_uploader("1️⃣  Excel sheet", type=["xlsx", "xls"], key=f"excel_{sid}")
+video_files = st.file_uploader(
+    "2️⃣  Video files",
+    type=["mp4", "mkv", "mov", "avi", "flv", "wmv"],
+    accept_multiple_files=True,
+    key=f"videos_{sid}",
+)
+
+mode = st.radio(
+    "3️⃣  Trim mode",
+    options=["fast", "accurate"],
+    horizontal=True,
+    format_func=lambda x: (
+        "Fast (stream copy — recommended on free tier)"
+        if x == "fast"
+        else "Accurate (re-encode — may hit memory limits)"
+    ),
+    key=f"mode_{sid}",
+)
+
+
+def validate_uploads(videos):
+    if not videos:
+        return None
+    if len(videos) > MAX_VIDEOS_PER_SESSION:
+        return f"Too many videos: {len(videos)}. Limit is {MAX_VIDEOS_PER_SESSION}."
+    oversized = [v.name for v in videos if v.size > MAX_FILE_MB * 1024 * 1024]
+    if oversized:
+        return f"Files exceed {MAX_FILE_MB} MB: {', '.join(oversized)}"
+    total_mb = sum(v.size for v in videos) / (1024 * 1024)
+    if total_mb > MAX_TOTAL_MB:
+        return f"Total size {total_mb:.0f} MB exceeds {MAX_TOTAL_MB} MB limit."
+    return None
+
+
+if video_files:
+    total_mb = sum(v.size for v in video_files) / (1024 * 1024)
+    st.caption(f"📦 {len(video_files)} file(s) · {total_mb:.1f} MB / {MAX_TOTAL_MB} MB used")
+
+validation_error = validate_uploads(video_files)
+if validation_error:
+    st.error(validation_error)
+
+
+def time_to_str(t):
+    if pd.isna(t):
+        return None
+    if hasattr(t, "hour") and hasattr(t, "minute") and hasattr(t, "second"):
+        return f"{t.hour:02d}:{t.minute:02d}:{t.second:02d}"
+    if isinstance(t, pd.Timedelta):
+        total = int(t.total_seconds())
+        h, rem = divmod(total, 3600)
+        m, s = divmod(rem, 60)
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return str(t).strip()
+
+
+def trim(input_path, start, end, output_path, mode):
+    if mode == "fast":
+        cmd = [
+            "ffmpeg", "-y",
+            "-ss", start, "-to", end,
+            "-i", str(input_path),
+            "-c", "copy",
+            "-avoid_negative_ts", "make_zero",
+            str(output_path),
+        ]
+    else:
+        cmd = [
+            "ffmpeg", "-y",
+            "-i", str(input_path),
+            "-ss", start, "-to", end,
+            "-c:v", "libx264", "-c:a", "aac",
+            "-preset", "ultrafast", "-crf", "28",
+            "-threads", "1",
+            str(output_path),
+        ]
+    result = subprocess.run(cmd, capture_output=True)
+    tail = result.stderr.decode("utf-8", errors="ignore")[-400:]
+    return result.returncode == 0, tail
+
+
+can_run = (
+    excel_file is not None
+    and video_files
+    and validation_error is None
+    and st.session_state.results is None
+)
+
+run = st.button(
+    "▶️  Trim videos",
+    disabled=not can_run,
+    type="primary",
+    use_container_width=True,
+)
+
+if run:
+    tmpdir = tempfile.mkdtemp()
+    tmp = Path(tmpdir)
+
+    video_map = {}
+    for v in video_files:
+        vpath = tmp / v.name
+        with open(vpath, "wb") as f:
+            f.write(v.getbuffer())
+        video_map[Path(v.name).stem.lower()] = vpath
+    gc.collect()
+
+    df = pd.read_excel(excel_file)
+    df.columns = [str(c).strip().lower() for c in df.columns]
+    col_map = {}
+    for c in df.columns:
+        if "video" in c or "name" in c:
+            col_map[c] = "video_name"
+        elif "start" in c:
+            col_map[c] = "start"
+        elif "end" in c or "endl" in c:
+            col_map[c] = "end"
+    df = df.rename(columns=col_map)
+
+    required = {"video_name", "start", "end"}
+    if not required.issubset(df.columns):
+        st.error(f"Excel missing required columns. Found: {list(df.columns)}")
+        st.stop()
+
+    df = df.dropna(subset=["video_name", "start", "end"]).reset_index(drop=True)
+    if len(df) == 0:
+        st.warning("No rows with all three fields filled in.")
+        st.stop()
+
+    out_dir = tmp / "Trimmed"
+    out_dir.mkdir(exist_ok=True)
+
+    progress = st.progress(0.0, text="Starting…")
+    log = st.container()
+    outputs = []
+    failed = []
+
+    for i, row in df.iterrows():
+        name = str(row["video_name"]).strip()
+        start = time_to_str(row["start"])
+        end = time_to_str(row["end"])
+
+        progress.progress(i / len(df), text=f"[{i+1}/{len(df)}] {name}")
+
+        key = name.lower()
+        vpath = video_map.get(key)
+        if not vpath:
+            for k, p in video_map.items():
+                if key in k or k.startswith(key[:20]):
+                    vpath = p
+                    break
+
+        if not vpath:
+            failed.append(f"{name}: no matching uploaded video")
+            log.warning(f"⚠️  **{name}** — no matching video")
+            continue
+
+        out_file = out_dir / f"{vpath.stem}_trimmed{vpath.suffix}"
+        ok, err = trim(vpath, start, end, out_file, mode)
+        if ok:
+            outputs.append((out_file.name, out_file.read_bytes()))
+            log.success(f"✅  **{name}** → `{out_file.name}`")
+        else:
+            failed.append(f"{name}: {err}")
+            log.error(f"❌  **{name}** — FFmpeg error")
+        gc.collect()
+
+    progress.progress(1.0, text="Done")
+
+    st.session_state.results = {"outputs": outputs, "failed": failed}
+
+    video_map.clear()
+    del df
+    gc.collect()
+    st.rerun()
+
+
+if st.session_state.results is not None:
+    r = st.session_state.results
+    st.success(
+        f"Finished. Success: **{len(r['outputs'])}** · Failed: **{len(r['failed'])}**"
+    )
+
+    for filename, data in r["outputs"]:
+        st.download_button(
+            f"⬇️  Download `{filename}`",
+            data=data,
+            file_name=filename,
+            mime="video/mp4",
+            use_container_width=True,
+            key=f"dl_{filename}",
+        )
+
+    if r["failed"]:
+        with st.expander("Show failures"):
+            for f in r["failed"]:
+                st.text(f)
+
+    st.divider()
+    st.button(
+        "🧹 Clear & start new session",
+        on_click=_reset_session,
+        use_container_width=True,
+    )
